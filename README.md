@@ -346,12 +346,6 @@ Check all of the following:
 
 Remember that reinstalling the plugin may remove the Upstream rule.
 
-### The target returns `405 Not Allowed`
-
-Update to the latest package. An earlier version accidentally converted some
-empty-body `GET` requests into `POST` requests through libcurl. The current
-transport omits empty request bodies and preserves the original method.
-
 ### The fingerprint does not change
 
 1. Save the new profile in Mimikyu.
