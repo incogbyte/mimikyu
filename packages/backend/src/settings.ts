@@ -2,7 +2,7 @@ import { randomBytes } from "crypto";
 import { mkdir, open, readdir, readFile, rename, rm } from "fs/promises";
 import path from "path";
 
-import type { BrowserMode, Settings } from "shared";
+import type { Settings } from "shared";
 
 import { SerialQueue } from "./serial";
 import type { BackendSDK } from "./types";
@@ -12,13 +12,12 @@ const SETTINGS_FILE = "settings.json";
 const DEFAULT_SETTINGS: Settings = {
   enabled: true,
   autoStart: true,
-  browserMode: "docker-managed",
-  agentHost: "127.0.0.1",
-  agentPort: 38427,
-  agentToken: "",
-  cookieMode: "shared",
-  cdpHost: "127.0.0.1",
-  cdpPort: 9222,
+  impersonateTarget: "chrome",
+  requestTimeoutSeconds: 30,
+  verifyTls: true,
+  followRedirects: true,
+  maxRedirects: 10,
+  autoUserAgent: true,
   maximumUploadMiB: 8,
 };
 
@@ -86,31 +85,35 @@ export class SettingsStore {
       throw new Error("Settings file must contain an object");
     }
     const candidate = value as Partial<Settings>;
-    const browserMode = candidate.browserMode as BrowserMode;
-    const agentPort = candidate.agentPort;
-    const agentToken = candidate.agentToken ?? DEFAULT_SETTINGS.agentToken;
-    const cookieMode = candidate.cookieMode ?? DEFAULT_SETTINGS.cookieMode;
-    const cdpPort = candidate.cdpPort;
+    const impersonateTarget =
+      candidate.impersonateTarget ?? DEFAULT_SETTINGS.impersonateTarget;
+    const requestTimeoutSeconds =
+      candidate.requestTimeoutSeconds ?? DEFAULT_SETTINGS.requestTimeoutSeconds;
+    const verifyTls = candidate.verifyTls ?? DEFAULT_SETTINGS.verifyTls;
+    const followRedirects =
+      candidate.followRedirects ?? DEFAULT_SETTINGS.followRedirects;
+    const maxRedirects =
+      candidate.maxRedirects ?? DEFAULT_SETTINGS.maxRedirects;
+    const autoUserAgent =
+      candidate.autoUserAgent ?? DEFAULT_SETTINGS.autoUserAgent;
     const maximumUploadMiB = candidate.maximumUploadMiB;
     if (
       typeof candidate.enabled !== "boolean" ||
       typeof candidate.autoStart !== "boolean" ||
-      (browserMode !== "docker-managed" && browserMode !== "external-cdp") ||
-      typeof candidate.agentHost !== "string" ||
-      candidate.agentHost.length === 0 ||
-      typeof agentPort !== "number" ||
-      !Number.isInteger(agentPort) ||
-      agentPort < 0 ||
-      agentPort > 65535 ||
-      typeof agentToken !== "string" ||
-      agentToken.length > 4096 ||
-      (cookieMode !== "shared" && cookieMode !== "isolated") ||
-      typeof candidate.cdpHost !== "string" ||
-      candidate.cdpHost.length === 0 ||
-      typeof cdpPort !== "number" ||
-      !Number.isInteger(cdpPort) ||
-      cdpPort < 1 ||
-      cdpPort > 65535 ||
+      typeof impersonateTarget !== "string" ||
+      impersonateTarget.length === 0 ||
+      impersonateTarget.length > 128 ||
+      typeof requestTimeoutSeconds !== "number" ||
+      !Number.isFinite(requestTimeoutSeconds) ||
+      requestTimeoutSeconds < 1 ||
+      requestTimeoutSeconds > 300 ||
+      typeof verifyTls !== "boolean" ||
+      typeof followRedirects !== "boolean" ||
+      typeof maxRedirects !== "number" ||
+      !Number.isInteger(maxRedirects) ||
+      maxRedirects < 0 ||
+      maxRedirects > 50 ||
+      typeof autoUserAgent !== "boolean" ||
       typeof maximumUploadMiB !== "number" ||
       !Number.isSafeInteger(maximumUploadMiB) ||
       maximumUploadMiB < 0 ||
@@ -121,16 +124,13 @@ export class SettingsStore {
     return {
       enabled: candidate.enabled,
       autoStart: candidate.autoStart,
-      browserMode,
-      agentHost: candidate.agentHost,
-      agentPort,
-      agentToken,
-      cookieMode,
-      cdpHost: candidate.cdpHost,
-      cdpPort,
+      impersonateTarget,
+      requestTimeoutSeconds,
+      verifyTls,
+      followRedirects,
+      maxRedirects,
+      autoUserAgent,
       maximumUploadMiB,
     };
   }
 }
-
-export { DEFAULT_SETTINGS };

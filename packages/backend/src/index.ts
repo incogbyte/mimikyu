@@ -36,37 +36,34 @@ async function updateSettings(
     return { kind: "Error", error: "Settings must be an object" };
   }
   if (
-    settings.browserMode !== "docker-managed" &&
-    settings.browserMode !== "external-cdp"
-  ) {
-    return { kind: "Error", error: "Invalid browser mode" };
-  }
-  if (
-    typeof settings.agentHost !== "string" ||
-    settings.agentHost.length === 0 ||
-    !Number.isInteger(settings.agentPort) ||
-    settings.agentPort < 0 ||
-    settings.agentPort > 65535 ||
-    typeof settings.cdpHost !== "string" ||
-    settings.cdpHost.length === 0 ||
-    !Number.isInteger(settings.cdpPort) ||
-    settings.cdpPort < 1 ||
-    settings.cdpPort > 65535 ||
+    typeof settings.impersonateTarget !== "string" ||
+    settings.impersonateTarget.length === 0 ||
+    settings.impersonateTarget.length > 128 ||
+    typeof settings.requestTimeoutSeconds !== "number" ||
+    !Number.isFinite(settings.requestTimeoutSeconds) ||
+    settings.requestTimeoutSeconds < 1 ||
+    settings.requestTimeoutSeconds > 300 ||
+    typeof settings.verifyTls !== "boolean" ||
+    typeof settings.followRedirects !== "boolean" ||
+    !Number.isInteger(settings.maxRedirects) ||
+    settings.maxRedirects < 0 ||
+    settings.maxRedirects > 50 ||
+    typeof settings.autoUserAgent !== "boolean" ||
     !Number.isSafeInteger(settings.maximumUploadMiB) ||
     settings.maximumUploadMiB < 0 ||
     settings.maximumUploadMiB > 1_048_576
   ) {
-    return { kind: "Error", error: "Invalid agent, CDP, or upload settings" };
+    return { kind: "Error", error: "Invalid impersonation or upload settings" };
   }
 
   try {
     const saved = await settingsStore.save(sdk, settings);
     if (saved.enabled && saved.autoStart && agent !== undefined) {
-      const started = await agent.start(saved);
+      const started = await agent.start();
       if (started.kind === "Error") {
         return {
           kind: "Error",
-          error: `Settings were saved, but the browser agent could not start: ${started.error}`,
+          error: `Settings were saved, but the agent could not start: ${started.error}`,
         };
       }
     }
@@ -99,7 +96,7 @@ async function startAgent(_sdk: BackendSDK): Promise<Result<TransportStatus>> {
   if (agent === undefined)
     return { kind: "Error", error: "Agent is not initialized" };
   try {
-    return agent.start(settingsStore.get());
+    return agent.start();
   } catch (error) {
     return { kind: "Error", error: String(error) };
   }
@@ -117,14 +114,14 @@ function toActivityEvent(event: AgentRequestEvent): ActivityCompleteEvent {
       id: event.trace,
       outcome: "succeeded",
       statusCode: event.statusCode ?? 200,
-      protocol: "browser",
+      protocol: "curl-impersonate",
       durationMs: event.durationMs,
     };
   }
   return {
     id: event.trace,
     outcome: "failed",
-    error: event.error ?? "Browser agent request failed",
+    error: event.error ?? "Mimikyu agent request failed",
     durationMs: event.durationMs,
   };
 }
@@ -189,7 +186,15 @@ export async function init(sdk: SDK<Spec>): Promise<void> {
 
   const settings = settingsStore.get();
   if (settings.enabled && settings.autoStart) {
-    const result = await agent.start(settings);
-    if (result.kind === "Error") sdk.console.error(`[Mimikyu] ${result.error}`);
+    try {
+      const result = await agent.start();
+      if (result.kind === "Error") {
+        sdk.console.error(`[Mimikyu] ${result.error}`);
+      }
+    } catch (error) {
+      sdk.console.error(
+        `[Mimikyu] Agent startup failed without stopping the backend: ${String(error)}`,
+      );
+    }
   }
 }

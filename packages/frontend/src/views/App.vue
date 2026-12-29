@@ -2,7 +2,6 @@
 import Button from "primevue/button";
 import Card from "primevue/card";
 import InputNumber from "primevue/inputnumber";
-import InputText from "primevue/inputtext";
 import Message from "primevue/message";
 import Select from "primevue/select";
 import Tag from "primevue/tag";
@@ -22,14 +21,43 @@ const saving = ref(false);
 const action = ref<"start" | "stop">();
 const error = ref("");
 
-const modeOptions = [
-  { label: "Docker-managed Chrome", value: "docker-managed" },
-  { label: "External browser via CDP", value: "external-cdp" },
-];
-const cookieModeOptions = [
-  { label: "Shared browser session", value: "shared" },
-  { label: "Isolated session clone", value: "isolated" },
-];
+const impersonateTargetOptions = [
+  "chrome",
+  "firefox",
+  "safari",
+  "chrome_android",
+  "safari_ios",
+  "chrome136",
+  "chrome133a",
+  "chrome131",
+  "chrome124",
+  "chrome123",
+  "chrome120",
+  "chrome119",
+  "chrome116",
+  "chrome110",
+  "chrome107",
+  "chrome104",
+  "chrome101",
+  "chrome100",
+  "chrome99",
+  "chrome131_android",
+  "chrome99_android",
+  "safari260",
+  "safari184",
+  "safari180",
+  "safari170",
+  "safari155",
+  "safari153",
+  "safari260_ios",
+  "safari184_ios",
+  "safari180_ios",
+  "safari172_ios",
+  "firefox133",
+  "edge101",
+  "edge99",
+  "tor145",
+].map((value) => ({ label: value, value }));
 
 function unwrap<T>(result: Result<T>): T {
   if (result.kind === "Error") throw new Error(result.error);
@@ -47,7 +75,7 @@ function applyStatus(value: TransportStatus): void {
 const statusSeverity = computed(() => {
   switch (status.value?.state) {
     case "running":
-      return status.value.browser === "connected" ? "success" : "warn";
+      return status.value.impersonation === "ready" ? "success" : "warn";
     case "error":
     case "unsupported":
       return "danger";
@@ -62,8 +90,8 @@ const statusSeverity = computed(() => {
 const statusLabel = computed(() => {
   if (!status.value) return "loading";
   if (status.value.state !== "running") return status.value.state;
-  return status.value.browser === "connected"
-    ? "browser connected"
+  return status.value.impersonation === "ready"
+    ? "impersonation ready"
     : "agent running";
 });
 
@@ -144,7 +172,7 @@ onMounted(() => void load());
           <div class="min-w-0">
             <h3 class="text-lg font-semibold">Mimikyu</h3>
             <p class="text-sm text-surface-400">
-              Persistent browser execution for Caido traffic
+              Browser TLS and HTTP/2 impersonation for Caido traffic
             </p>
           </div>
           <Tag
@@ -172,15 +200,14 @@ onMounted(() => void load());
             }}</Message>
 
             <Message severity="secondary" :closable="false">
-              Mimikyu keeps the browser and its profile alive. Each request uses
-              a background target; the browser is not opened or closed per
-              request.
+              Requests are sent once through curl-impersonate. No Python,
+              virtual environment, Docker container, or browser is required.
             </Message>
 
             <div v-if="settings" class="flex flex-col gap-5">
               <div class="flex items-center gap-4">
                 <div class="flex-1 min-w-0">
-                  <div class="text-sm font-medium">Enable browser routing</div>
+                  <div class="text-sm font-medium">Enable routing</div>
                   <p class="text-sm text-surface-400">
                     Route matching Caido upstream rules through Mimikyu.
                   </p>
@@ -192,7 +219,7 @@ onMounted(() => void load());
                 <div class="flex-1 min-w-0">
                   <div class="text-sm font-medium">Start with plugin</div>
                   <p class="text-sm text-surface-400">
-                    Connect to the agent automatically.
+                    Start the local impersonation agent automatically.
                   </p>
                 </div>
                 <ToggleSwitch
@@ -203,112 +230,85 @@ onMounted(() => void load());
 
               <div class="flex items-center gap-4">
                 <div class="flex-1 min-w-0">
-                  <label class="text-sm font-medium" for="browser-mode"
-                    >Browser mode</label
+                  <label class="text-sm font-medium" for="impersonate-target"
+                    >Browser fingerprint</label
                   >
                   <p class="text-sm text-surface-400">
-                    Use the managed Docker browser or an external CDP browser.
+                    TLS ClientHello and HTTP/2 profile supplied by
+                    curl-impersonate.
                   </p>
                 </div>
                 <Select
-                  v-model="settings.browserMode"
-                  input-id="browser-mode"
-                  :options="modeOptions"
+                  v-model="settings.impersonateTarget"
+                  input-id="impersonate-target"
+                  :options="impersonateTargetOptions"
                   option-label="label"
                   option-value="value"
+                  filter
                   class="w-64"
                 />
               </div>
 
               <div class="grid grid-cols-2 gap-4">
                 <div>
-                  <label class="text-sm font-medium" for="agent-host"
-                    >Agent host</label
+                  <label class="text-sm font-medium" for="request-timeout"
+                    >Timeout (seconds)</label
                   >
-                  <InputText
-                    id="agent-host"
-                    v-model="settings.agentHost"
+                  <InputNumber
+                    v-model="settings.requestTimeoutSeconds"
+                    input-id="request-timeout"
+                    :min="1"
+                    :max="300"
+                    :max-fraction-digits="1"
                     class="w-full mt-1"
                   />
                 </div>
                 <div>
-                  <label class="text-sm font-medium" for="agent-port"
-                    >Agent port</label
+                  <label class="text-sm font-medium" for="max-redirects"
+                    >Maximum redirects</label
                   >
                   <InputNumber
-                    v-model="settings.agentPort"
-                    input-id="agent-port"
+                    v-model="settings.maxRedirects"
+                    input-id="max-redirects"
                     :min="0"
-                    :max="65535"
+                    :max="50"
                     :max-fraction-digits="0"
                     class="w-full mt-1"
                   />
                 </div>
-              </div>
-
-              <div v-if="settings.browserMode === 'docker-managed'">
-                <label class="text-sm font-medium" for="agent-token"
-                  >Agent token</label
-                >
-                <p class="text-sm text-surface-400">
-                  Must match the local Docker agent. Keep this value private.
-                </p>
-                <InputText
-                  id="agent-token"
-                  v-model="settings.agentToken"
-                  type="password"
-                  class="w-full mt-1"
-                />
               </div>
 
               <div class="flex items-center gap-4">
                 <div class="flex-1 min-w-0">
-                  <label class="text-sm font-medium" for="cookie-mode"
-                    >Cookie/session mode</label
-                  >
+                  <div class="text-sm font-medium">Verify TLS certificates</div>
                   <p class="text-sm text-surface-400">
-                    Isolated mode runs the request in a disposable browser
-                    context cloned from the active session, so Replay cookies
-                    override it without mutating the shared profile.
+                    Keep enabled unless the test environment requires a custom
+                    interception setup.
                   </p>
                 </div>
-                <Select
-                  v-model="settings.cookieMode"
-                  input-id="cookie-mode"
-                  :options="cookieModeOptions"
-                  option-label="label"
-                  option-value="value"
-                  class="w-64"
-                />
+                <ToggleSwitch v-model="settings.verifyTls" />
               </div>
 
-              <div
-                v-if="settings.browserMode === 'external-cdp'"
-                class="grid grid-cols-2 gap-4"
-              >
-                <div>
-                  <label class="text-sm font-medium" for="cdp-host"
-                    >CDP host</label
-                  >
-                  <InputText
-                    id="cdp-host"
-                    v-model="settings.cdpHost"
-                    class="w-full mt-1"
-                  />
+              <div class="flex items-center gap-4">
+                <div class="flex-1 min-w-0">
+                  <div class="text-sm font-medium">Follow redirects</div>
+                  <p class="text-sm text-surface-400">
+                    Return the final response after the configured redirect
+                    chain.
+                  </p>
                 </div>
-                <div>
-                  <label class="text-sm font-medium" for="cdp-port"
-                    >CDP port</label
-                  >
-                  <InputNumber
-                    v-model="settings.cdpPort"
-                    input-id="cdp-port"
-                    :min="1"
-                    :max="65535"
-                    :max-fraction-digits="0"
-                    class="w-full mt-1"
-                  />
+                <ToggleSwitch v-model="settings.followRedirects" />
+              </div>
+
+              <div class="flex items-center gap-4">
+                <div class="flex-1 min-w-0">
+                  <div class="text-sm font-medium">Automatic User-Agent</div>
+                  <p class="text-sm text-surface-400">
+                    Replace the original User-Agent with the selected browser
+                    profile's value.
+                  </p>
                 </div>
+                <ToggleSwitch v-model="settings.autoUserAgent" />
               </div>
 
               <div>
@@ -316,8 +316,8 @@ onMounted(() => void load());
                   >Maximum upload (MiB)</label
                 >
                 <p class="text-sm text-surface-400">
-                  Use 0 for unlimited. The first MVP still limits browser
-                  uploads.
+                  Maximum request body accepted by the private agent. Use 0 for
+                  the 8 MiB default; uploads are capped at 1 GiB.
                 </p>
                 <InputNumber
                   v-model="settings.maximumUploadMiB"

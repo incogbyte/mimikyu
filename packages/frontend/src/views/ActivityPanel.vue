@@ -84,6 +84,10 @@ function formatTarget(entry: ActivityEntry): string {
   return `${entry.scheme}://${entry.host}:${entry.port.toString()}`;
 }
 
+function formatMode(entry: ActivityEntry): string {
+  return entry.impersonateTarget;
+}
+
 function formatResult(entry: ActivityEntry): string {
   switch (entry.state) {
     case "succeeded":
@@ -190,11 +194,11 @@ onMounted(() => void refresh());
             <span class="font-mono text-sm">{{ formatTarget(data) }}</span>
           </template>
         </Column>
-        <Column
-          field="browserMode"
-          header="Browser"
-          class="whitespace-nowrap"
-        />
+        <Column header="Profile" class="whitespace-nowrap">
+          <template #body="{ data }">
+            {{ formatMode(data) }}
+          </template>
+        </Column>
         <Column header="Identity" class="whitespace-nowrap">
           <template #body="{ data }">
             <Tag

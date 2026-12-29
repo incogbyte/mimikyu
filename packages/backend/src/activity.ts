@@ -19,7 +19,7 @@ const MAX_ERROR_LENGTH = 500;
 
 type BeginActivity = Pick<
   ActivityEntry,
-  "host" | "method" | "port" | "browserMode" | "scheme"
+  "host" | "method" | "port" | "impersonateTarget" | "scheme"
 >;
 
 export class ActivityStore {
@@ -67,7 +67,7 @@ export class ActivityStore {
     } else {
       entry.state = "failed";
       entry.error = this.truncate(
-        event.error ?? "Browser agent request failed",
+        event.error ?? "Mimikyu agent request failed",
       );
     }
     this.publish(entry);
@@ -92,7 +92,7 @@ export class ActivityStore {
       id: entry.id,
       outcome: "succeeded",
       statusCode: response.getCode(),
-      protocol: "caido",
+      protocol: "curl-impersonate",
       durationMs: response.getRoundtripTime(),
     });
   }

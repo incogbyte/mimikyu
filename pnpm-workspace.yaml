@@ -4,11 +4,26 @@ packages:
 
 ignoreScripts: true
 
+# The Caido package is a single cross-platform artifact. Include native optional
+# dependencies for every supported agent runtime instead of only the build host.
+supportedArchitectures:
+  os:
+    - darwin
+    - linux
+    - win32
+  cpu:
+    - x64
+    - arm64
+  libc:
+    - glibc
+    - musl
+
 overrides:
   "@caido-community/dev>glob": "12.0.0"
   "@caido-community/dev>sharp": "0.35.3"
   "@caido-community/dev>vite": "6.4.3"
-  "@caido-community/dev>ws": "8.21.3"
+  "@caido-community/dev>ws": "8.23.4"
   "cookie": "0.7.2"
   "esbuild": "0.25.0"
   "qs": "6.15.3"
+  "ws": "8.23.4"

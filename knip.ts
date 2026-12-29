@@ -3,13 +3,12 @@ import type { KnipConfig } from "knip";
 const config: KnipConfig = {
   workspaces: {
     ".": {
-      entry: [
-        "caido.config.ts",
-        "tests/browser/install.mjs",
-        "tests/caido/restart.mjs",
-      ],
-      // fingerprint is built by the Caido fixture; jq is provided by the release runner.
-      ignoreBinaries: ["fingerprint", "jq"],
+      entry: ["caido.config.ts", "tests/e2e/**/*.mjs"],
+    },
+    "agent": {
+      // Direct declaration makes the cross-platform optional binaries visible
+      // to the Caido asset packager; impers loads Koffi at runtime.
+      ignoreDependencies: ["koffi"],
     },
     "packages/shared": {
       project: ["src/**/*.ts"],

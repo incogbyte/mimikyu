@@ -16,7 +16,7 @@ export default defineConfig({
   id,
   name: "Mimikyu",
   description:
-    "Execute selected Caido traffic through a persistent browser session.",
+    "Execute Caido traffic with browser TLS and HTTP2 impersonation.",
   version: PLUGIN_VERSION,
   author: {
     name: "Incogbyte",
@@ -27,12 +27,7 @@ export default defineConfig({
       kind: "backend",
       id: "mimikyu-backend",
       root: "packages/backend",
-      assets: [
-        "./agent",
-        "./docker/chrome",
-        "./docker-compose.mimikyu.yml",
-        "./LICENSE",
-      ],
+      assets: ["./agent", "./LICENSE"],
     },
     {
       kind: "frontend",

@@ -13,7 +13,12 @@ const INTERNAL_HEADERS = {
   port: "X-Mimikyu-Port",
   trace: "X-Mimikyu-Trace",
   maxBody: "X-Mimikyu-Max-Body-Bytes",
-  cookieMode: "X-Mimikyu-Cookie-Mode",
+  impersonateTarget: "X-Mimikyu-Impersonate-Target",
+  timeoutSeconds: "X-Mimikyu-Timeout-Seconds",
+  verifyTls: "X-Mimikyu-Verify-Tls",
+  followRedirects: "X-Mimikyu-Follow-Redirects",
+  maxRedirects: "X-Mimikyu-Max-Redirects",
+  autoUserAgent: "X-Mimikyu-Auto-User-Agent",
 } as const;
 
 export function createUpstreamHandler(
@@ -55,14 +60,13 @@ export function createUpstreamHandler(
       host,
       method: spec.getMethod(),
       port,
-      browserMode: settings.browserMode,
+      impersonateTarget: settings.impersonateTarget,
       scheme,
     });
 
     const details = agent.getConnectionDetails();
     if (details === undefined) {
-      const message =
-        "Mimikyu browser agent is unavailable; refusing direct fallback";
+      const message = "Mimikyu agent is unavailable; refusing direct fallback";
       activity.fail(entry.id, message);
       return reject();
     }
@@ -76,11 +80,31 @@ export function createUpstreamHandler(
       INTERNAL_HEADERS.maxBody,
       String(settings.maximumUploadMiB * 1024 * 1024),
     );
-    spec.setHeader(INTERNAL_HEADERS.cookieMode, settings.cookieMode);
+    spec.setHeader(
+      INTERNAL_HEADERS.impersonateTarget,
+      settings.impersonateTarget,
+    );
+    spec.setHeader(
+      INTERNAL_HEADERS.timeoutSeconds,
+      String(settings.requestTimeoutSeconds),
+    );
+    spec.setHeader(INTERNAL_HEADERS.verifyTls, String(settings.verifyTls));
+    spec.setHeader(
+      INTERNAL_HEADERS.followRedirects,
+      String(settings.followRedirects),
+    );
+    spec.setHeader(
+      INTERNAL_HEADERS.maxRedirects,
+      String(settings.maxRedirects),
+    );
+    spec.setHeader(
+      INTERNAL_HEADERS.autoUserAgent,
+      String(settings.autoUserAgent),
+    );
 
     try {
       const connection = await sdk.net.connect(
-        `http://${settings.agentHost}:${details.port}`,
+        `http://127.0.0.1:${details.port}`,
       );
       return { connection, request: spec };
     } catch (error) {

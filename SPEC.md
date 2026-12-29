@@ -1,55 +1,65 @@
 # Mimikyu — Implementation Specification
 
-**Status:** MVP in progress  
+**Status:** Single-engine MVP
 **Version:** `0.1.0`
 
 ## Goal
 
-Mimikyu is a Caido plugin that executes selected requests through a persistent
-browser session. It combines the Caido plugin lifecycle and fail-closed relay
-patterns from `caido-impersonate-tls` with the browser/CDP execution model from
-`thermoptic`.
+Mimikyu routes selected Caido requests through local browser TLS/HTTP2
+impersonation. Its only execution engine is Node.js `impers` backed by
+libcurl-impersonate. Chrome, CDP, Docker-managed browsers, and alternate
+execution modes are intentionally outside the product architecture.
 
-The browser must be started once and kept alive. Mimikyu must never launch or
-close the complete browser for every request.
+Caido Upstream Plugin rules are the routing allowlist. Only explicitly selected,
+authorized targets should be routed through Mimikyu.
 
 ## Architecture
 
 ```text
 Caido upstream hook
-        │ authenticated localhost relay
+        │ authenticated loopback relay
         ▼
-Mimikyu agent
-        │ persistent CDP connection
-        ▼
-Chrome/Chromium browser
-        │ background target per request
+Mimikyu Node.js agent
+        │ impers Session / libcurl-impersonate
         ▼
 Target service
 ```
 
-### Components
+The backend starts the packaged agent on an ephemeral loopback port with a
+random per-process token. The agent sends exactly one request to the target. It
+does not send a copy from Caido and then replace its response.
+
+A global asynchronous session provides connection pooling and cookie state for
+the agent lifetime. The native library is resolved during startup; ordinary
+libcurl is never accepted as an impersonation fallback.
+
+## Components
 
 | Component | Responsibility |
 | --- | --- |
-| `packages/backend` | Caido API, upstream routing, settings, Activity, agent lifecycle, and fail-closed rejection. |
-| `packages/frontend` | Browser mode, endpoint, lifecycle, and Activity UI. |
+| `packages/backend` | Caido API, local agent lifecycle, upstream routing, settings, Activity, and fail-closed rejection. |
+| `packages/frontend` | Fingerprint/request options, lifecycle, and Activity UI. |
 | `packages/shared` | Settings, status, Activity, API, and event types. |
-| `agent` | Persistent CDP connection, target pool boundary, relay authentication, and response capture. |
-| `docker/chrome` | Persistent Chrome profile, Xpra UI, CDP endpoint, GPU/recovery options. |
+| `agent` | Native impersonation session, target catalog, relay authentication, and response forwarding. |
+| `tests/e2e` | Controlled origin and native source/package smoke tests. |
 
-## Browser lifecycle
+## Lifecycle
 
-1. Start or connect to the browser once.
-2. Keep the CDP browser connection alive.
-3. Create a background/hidden target for each request.
-4. Execute the browser operation in that target.
-5. Capture the response.
-6. Close only the target and its CDP session.
-7. Reconnect if the browser disconnects.
+1. Start the packaged local agent on an ephemeral loopback port.
+2. Resolve or download the pinned libcurl-impersonate release into the user
+   cache. `pnpm setup:agent` can perform this step explicitly.
+3. Refuse readiness if only ordinary libcurl is available.
+4. Create one asynchronous `impers.Session` for the agent lifetime.
+5. Emit `ready` only after native initialization succeeds.
+6. For each request, validate and strip internal headers and apply the selected
+   browser profile and request options.
+7. Send one target request and return its status, duplicate-safe headers, and
+   binary body.
+8. Close the session during agent shutdown.
 
-The default Docker mode uses a persistent named volume. An external-CDP mode
-will support a user-selected Chrome/Chromium/Edge/Brave instance later.
+Impersonation does not execute JavaScript or render pages. WebSocket upgrades
+are rejected with `501`. Responses are buffered and returned through the local
+HTTP/1.1 relay even when the upstream connection uses HTTP/2.
 
 ## Relay contract
 
@@ -63,12 +73,21 @@ X-Mimikyu-Host
 X-Mimikyu-Port
 X-Mimikyu-Trace
 X-Mimikyu-Max-Body-Bytes
+X-Mimikyu-Impersonate-Target
+X-Mimikyu-Timeout-Seconds
+X-Mimikyu-Verify-Tls
+X-Mimikyu-Follow-Redirects
+X-Mimikyu-Max-Redirects
+X-Mimikyu-Auto-User-Agent
 ```
 
-The agent must authenticate and validate the metadata, remove internal data
-from the browser-facing request, execute the browser route, and return the
-captured response. Invalid or unavailable routing must fail closed with an
-error response rather than falling back to Caido's direct transport.
+The agent authenticates and validates the metadata and removes all internal
+headers before sending the target request. Invalid or unavailable routing fails
+closed rather than falling back to Caido's direct transport.
+
+`GET /health` reports native session readiness. `GET /targets` returns the real
+native target catalog and categories. All target requests require the relay
+token.
 
 ## Settings
 
@@ -76,36 +95,60 @@ error response rather than falling back to Caido's direct transport.
 type Settings = {
   enabled: boolean;
   autoStart: boolean;
-  browserMode: "docker-managed" | "external-cdp";
-  agentHost: string;
-  agentPort: number;
-  cdpHost: string;
-  cdpPort: number;
+  impersonateTarget: string;
+  requestTimeoutSeconds: number;
+  verifyTls: boolean;
+  followRedirects: boolean;
+  maxRedirects: number;
+  autoUserAgent: boolean;
   maximumUploadMiB: number;
 };
 ```
 
-The browser profile is clean and persistent, not recreated for every request.
-The user can use the Docker Xpra UI to perform an authorized login and then
-reuse that session from Caido.
+Defaults are `chrome`, 30 seconds, TLS verification enabled, redirects enabled
+with a maximum of 10, automatic User-Agent, and an 8 MiB upload default. Settings
+files from the former multi-engine version are read only for these compatible
+fields; Browser/CDP/agent-external fields are discarded when settings are saved.
 
-## MVP scope
+## Privacy and failure behavior
 
-Implemented:
+Activity and normal logs must not contain request paths, query strings, bodies,
+cookies, raw headers, credentials, or tokens. Native request failures use
+sanitized messages.
 
-- Persistent agent and CDP browser connection.
-- Background/hidden target acquisition and cleanup.
-- GET/HEAD navigation capture.
-- Initial browser `fetch()` execution for POST and `Sec-Fetch-Dest: empty` requests.
-- Initial resource execution through injected browser HTML.
-- Initial URL-encoded form submission support.
-- Local relay token authentication.
-- Caido settings, Activity, and fail-closed rejection path.
-- Docker Chrome profile and Xpra development setup.
+The agent remains on loopback and requires its random token on relay requests.
+An unavailable native library or agent never authorizes direct fallback. No
+request is retried through another transport.
 
-Not yet implemented:
+## Native packaging
 
-- Multipart/file uploads and WebSockets.
-- Named egress routing through Chrome.
-- Production agent bundling and checksum packaging.
-- External-CDP UI validation and browser reconnect policy.
+The single cross-platform Caido ZIP explicitly includes Koffi binaries for:
+
+- macOS x64 and arm64;
+- Linux x64 and arm64, including glibc and musl binaries;
+- Windows x64 and arm64.
+
+The pinned libcurl-impersonate artifact is resolved into the user cache during
+setup or first start. `LIBCURL_IMPERSONATE_PATH` supports a reviewed local
+library. Production hardening should add explicit checksum verification for the
+downloaded libcurl artifact.
+
+## Implemented scope
+
+- Caido settings, Activity, Upstream integration, and fail-closed rejection.
+- Local-only agent lifecycle with random token and ephemeral port.
+- Browser TLS/HTTP2 impersonation with Chrome, Safari, Firefox, Edge, and Tor
+  targets supported by the pinned native library.
+- Binary request/response bodies and duplicate response headers.
+- Configurable timeout, redirects, TLS verification, and User-Agent behavior.
+- Native setup, cross-platform Koffi packaging, and real target discovery.
+- Unit tests plus native source and extracted-package E2E smoke tests in CI.
+
+## Follow-up work
+
+- Streaming/backpressure and complete cancellation semantics.
+- Authenticated upstream proxy support within the impersonation session.
+- Explicit checksum verification for downloaded libcurl artifacts.
+- Automated HTTPS fingerprint comparison against controlled JA3/JA4 and HTTP/2
+  observers.
+- Dynamic frontend target discovery instead of the static compatibility list.

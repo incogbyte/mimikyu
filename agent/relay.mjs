@@ -1,17 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { WebSocketServer } from 'ws';
 
 import {
-    applyRequestCookies,
-    executeFetch,
-    executeForm,
-    executeNavigation,
-    executeResource,
-    createWebSocketBridge,
-} from './browser-executor.mjs';
-import { runAfterHook, runBeforeHook } from './hook-runner.mjs';
-import { browserFetchHeaders, classifyRequest, getPageUrl } from './request-classifier.mjs';
+    DEFAULT_IMPERSONATION_OPTIONS,
+    sanitizeImpersonationRequestHeaders,
+} from './impersonation-options.mjs';
 
 const TOKEN_HEADER = 'x-mimikyu-token';
 const SCHEME_HEADER = 'x-mimikyu-scheme';
@@ -19,18 +12,13 @@ const HOST_HEADER = 'x-mimikyu-host';
 const PORT_HEADER = 'x-mimikyu-port';
 const TRACE_HEADER = 'x-mimikyu-trace';
 const MAX_BODY_HEADER = 'x-mimikyu-max-body-bytes';
-const COOKIE_MODE_HEADER = 'x-mimikyu-cookie-mode';
 const REJECT_HEADER = 'x-mimikyu-reject';
-const INTERNAL_HEADERS = new Set([
-    TOKEN_HEADER,
-    SCHEME_HEADER,
-    HOST_HEADER,
-    PORT_HEADER,
-    TRACE_HEADER,
-    MAX_BODY_HEADER,
-    COOKIE_MODE_HEADER,
-    REJECT_HEADER,
-]);
+const IMPERSONATE_TARGET_HEADER = 'x-mimikyu-impersonate-target';
+const TIMEOUT_SECONDS_HEADER = 'x-mimikyu-timeout-seconds';
+const VERIFY_TLS_HEADER = 'x-mimikyu-verify-tls';
+const FOLLOW_REDIRECTS_HEADER = 'x-mimikyu-follow-redirects';
+const MAX_REDIRECTS_HEADER = 'x-mimikyu-max-redirects';
+const AUTO_USER_AGENT_HEADER = 'x-mimikyu-auto-user-agent';
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 function tokenMatches(candidate, expected) {
@@ -91,45 +79,102 @@ function responseHeaders(headers, body) {
     return result;
 }
 
-function streamingHeaders(headers) {
-    const result = { ...headers };
-    delete result['content-length'];
-    return result;
-}
-
 function requestHeaders(request) {
     const result = {};
     for (const [key, value] of Object.entries(request.headers || {})) {
-        if (INTERNAL_HEADERS.has(key.toLowerCase())) continue;
+        if (key.toLowerCase().startsWith('x-mimikyu-')) continue;
         result[key] = value;
     }
     return result;
 }
 
-function extractOverrideHeaders(headers) {
-    const result = {};
-    const authorization = headers.authorization;
-    if (authorization !== undefined) {
-        result.Authorization = Array.isArray(authorization) ? authorization[0] : String(authorization);
+function singleHeader(headers, name) {
+    const value = headers[name];
+    if (Array.isArray(value)) {
+        throw Object.assign(new Error('Invalid impersonation option'), { statusCode: 400 });
     }
-    return result;
+    return value;
+}
+
+function booleanOption(headers, name, fallback, message) {
+    const value = singleHeader(headers, name);
+    if (value === undefined) return fallback;
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+    throw Object.assign(new Error(message), { statusCode: 400 });
+}
+
+function impersonationOptions(headers) {
+    const target = singleHeader(headers, IMPERSONATE_TARGET_HEADER)
+        ?? DEFAULT_IMPERSONATION_OPTIONS.impersonateTarget;
+    if (!/^[a-z][a-z0-9_]{0,63}$/u.test(target)) {
+        throw Object.assign(new Error('Invalid impersonation target'), { statusCode: 400 });
+    }
+    const timeoutSeconds = Number(singleHeader(headers, TIMEOUT_SECONDS_HEADER)
+        ?? DEFAULT_IMPERSONATION_OPTIONS.timeoutSeconds);
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 3600) {
+        throw Object.assign(new Error('Invalid impersonation timeout'), { statusCode: 400 });
+    }
+    const maxRedirects = Number(singleHeader(headers, MAX_REDIRECTS_HEADER)
+        ?? DEFAULT_IMPERSONATION_OPTIONS.maxRedirects);
+    if (!Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 100) {
+        throw Object.assign(new Error('Invalid maximum redirect count'), { statusCode: 400 });
+    }
+    return {
+        impersonateTarget: target,
+        timeoutSeconds,
+        verifyTls: booleanOption(
+            headers,
+            VERIFY_TLS_HEADER,
+            DEFAULT_IMPERSONATION_OPTIONS.verifyTls,
+            'Invalid TLS verification setting',
+        ),
+        followRedirects: booleanOption(
+            headers,
+            FOLLOW_REDIRECTS_HEADER,
+            DEFAULT_IMPERSONATION_OPTIONS.followRedirects,
+            'Invalid redirect setting',
+        ),
+        maxRedirects,
+        autoUserAgent: booleanOption(
+            headers,
+            AUTO_USER_AGENT_HEADER,
+            DEFAULT_IMPERSONATION_OPTIONS.autoUserAgent,
+            'Invalid automatic User-Agent setting',
+        ),
+    };
 }
 
 export function createRelay({
     token,
-    browserManager,
+    impersonationTransport,
     port = 0,
     host = '127.0.0.1',
     onRequest = () => {},
-    beforeHookPath,
-    afterHookPath,
-    isReady = () => browserManager.connected,
+    isReady,
 }) {
+    const readyCheck = isReady || (() => impersonationTransport?.sessionActive === true);
     const server = createServer(async (request, response) => {
         if (request.url === '/health') {
-            const ready = isReady();
-            const body = JSON.stringify({ browser: ready ? 'connected' : 'unavailable' });
+            const ready = readyCheck();
+            const body = JSON.stringify({
+                engine: 'impersonation',
+                impersonation: ready ? 'ready' : 'unavailable',
+                session_active: impersonationTransport?.sessionActive === true,
+            });
             response.writeHead(ready ? 200 : 503, {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(body),
+            });
+            response.end(body);
+            return;
+        }
+        if (request.url === '/targets' && request.method === 'GET') {
+            const body = JSON.stringify(impersonationTransport?.getTargets() || {
+                targets: [],
+                categories: {},
+            });
+            response.writeHead(200, {
                 'content-type': 'application/json',
                 'content-length': Buffer.byteLength(body),
             });
@@ -148,8 +193,8 @@ export function createRelay({
                 writeError(response, 503, 'Mimikyu routing is unavailable; direct fallback is disabled');
                 return;
             }
-            if (!isReady()) {
-                writeError(response, 503, 'Mimikyu browser is not ready');
+            if (!readyCheck() || !impersonationTransport) {
+                writeError(response, 503, 'Mimikyu impersonation transport is not ready');
                 return;
             }
             const url = targetUrl(request);
@@ -157,85 +202,27 @@ export function createRelay({
             const maximum = Number.isFinite(maximumHeader) && maximumHeader > 0
                 ? maximumHeader
                 : DEFAULT_MAX_BODY_BYTES;
+            const options = impersonationOptions(request.headers);
             const body = await readBody(request, Math.min(maximum, 1024 * 1024 * 1024));
             const headers = requestHeaders(request);
-            const route = classifyRequest({ method: request.method, headers });
-            if (route.kind === 'unsupported-resource') {
-                writeError(response, 501, `Resource route is not implemented: ${route.destination}`);
-                return;
-            }
-            const cookieMode = request.headers[COOKIE_MODE_HEADER] === 'isolated'
-                ? 'isolated'
-                : 'shared';
-            const target = await browserManager.acquireTarget({ cookieMode });
-            try {
-                await applyRequestCookies(target, url, headers);
-                const hookRequest = {
-                    id: trace,
-                    url,
-                    method: request.method || 'GET',
-                    headers,
-                    body,
-                };
-                await runBeforeHook(beforeHookPath, target, hookRequest);
-                let responseStarted = false;
-                const onHeaders = (info) => {
-                    if (responseStarted) return;
-                    response.writeHead(info.statusCode, streamingHeaders(info.headers));
-                    responseStarted = true;
-                };
-                const onChunk = (chunk) => {
-                    if (!responseStarted) return;
-                    if (request.method !== 'HEAD') response.write(chunk);
-                };
-                const streamOptions = {
-                    onHeaders,
-                    onChunk,
-                    overrideHeaders: extractOverrideHeaders(headers),
-                };
-                const result = route.kind === 'navigation'
-                    ? await executeNavigation(target, url, streamOptions)
-                    : route.kind === 'resource'
-                        ? await executeResource(target, {
-                            url,
-                            pageUrl: getPageUrl(url, headers),
-                            destination: route.destination,
-                            ...streamOptions,
-                        })
-                        : route.kind === 'form'
-                            ? await executeForm(target, {
-                                url,
-                                pageUrl: getPageUrl(url, headers),
-                                method: request.method || 'POST',
-                                body,
-                                contentType: String(headers['content-type'] || ''),
-                                ...streamOptions,
-                            })
-                        : await executeFetch(target, {
-                            url,
-                            pageUrl: getPageUrl(url, headers),
-                            method: request.method || 'GET',
-                            headers: browserFetchHeaders(headers),
-                            body,
-                            ...streamOptions,
-                        });
-                try {
-                    await runAfterHook(afterHookPath, target, hookRequest, result);
-                } catch (hookError) {
-                    process.stderr.write(`[Mimikyu] after-request hook failed: ${String(hookError)}\n`);
-                }
-                if (!responseStarted) {
-                    response.writeHead(
-                        result.statusCode,
-                        responseHeaders(result.headers, result.body),
-                    );
-                    responseStarted = true;
-                }
-                response.end();
-                onRequest({ trace, outcome: 'succeeded', statusCode: result.statusCode, durationMs: Date.now() - started });
-            } finally {
-                await browserManager.releaseTarget(target);
-            }
+            const result = await impersonationTransport.executeImpersonatedRequest({
+                method: request.method || 'GET',
+                url,
+                headers: sanitizeImpersonationRequestHeaders(headers, options.autoUserAgent),
+                body,
+                ...options,
+            });
+            response.writeHead(
+                result.statusCode,
+                responseHeaders(result.headers, result.body),
+            );
+            response.end(request.method === 'HEAD' ? undefined : result.body);
+            onRequest({
+                trace,
+                outcome: 'succeeded',
+                statusCode: result.statusCode,
+                durationMs: Date.now() - started,
+            });
         } catch (error) {
             const statusCode = Number(error?.statusCode) || 502;
             const message = error instanceof Error ? error.message : String(error);
@@ -244,82 +231,12 @@ export function createRelay({
             onRequest({ trace, outcome: 'failed', error: message, durationMs: Date.now() - started });
         }
     });
-    const webSocketServer = new WebSocketServer({ noServer: true });
-    server.on('upgrade', (request, socket, head) => {
-        const trace = String(request.headers[TRACE_HEADER] || 'unknown');
+    server.on('upgrade', (request, socket) => {
         if (!tokenMatches(request.headers[TOKEN_HEADER], token)) {
             socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
             return;
         }
-        if (request.headers[REJECT_HEADER] === 'true' || !isReady()) {
-            socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-            return;
-        }
-        webSocketServer.handleUpgrade(request, socket, head, async (client) => {
-            const started = Date.now();
-            let target;
-            let bridge;
-            let opened = false;
-            let released = false;
-            const release = async () => {
-                if (released) return;
-                released = true;
-                await browserManager.releaseTarget(target).catch(() => {});
-            };
-            try {
-                const queue = [];
-                client.on('message', (data, binary) => {
-                    const message = binary ? data : data.toString();
-                    process.stdout.write(`${JSON.stringify({ event: 'websocket', phase: 'client-message', binary: Boolean(binary) })}\n`);
-                    if (opened && bridge) void bridge.send(message, binary);
-                    else queue.push({ data: message, binary });
-                });
-                const url = targetUrl(request);
-                const webSocketUrl = url.replace(/^http/u, 'ws');
-                const headers = requestHeaders(request);
-                const pageUrl = getPageUrl(url, headers);
-                const protocols = String(request.headers['sec-websocket-protocol'] || '')
-                    .split(',')
-                    .map((value) => value.trim())
-                    .filter(Boolean);
-                target = await browserManager.acquireTarget();
-                await applyRequestCookies(target, url, headers);
-                bridge = await createWebSocketBridge(target, {
-                    url: webSocketUrl,
-                    pageUrl,
-                    protocols,
-                    onOpen: () => {
-                        opened = true;
-                        for (const message of queue.splice(0)) bridge.send(message.data, message.binary);
-                        onRequest({ trace, outcome: 'succeeded', statusCode: 101, durationMs: Date.now() - started });
-                    },
-                    onMessage: (data, binary) => {
-                        process.stdout.write(`${JSON.stringify({ event: 'websocket', phase: 'browser-message', binary: Boolean(binary) })}\n`);
-                        if (client.readyState === 1) client.send(data, { binary });
-                    },
-                    onClose: (code, reason) => {
-                        if (client.readyState === 1) client.close(code || 1000, reason || '');
-                        void release();
-                    },
-                    onError: (error) => {
-                        if (client.readyState === 1) client.close(1011, String(error).slice(0, 120));
-                        void release();
-                    },
-                });
-                client.on('close', () => {
-                    void bridge?.close();
-                    void release();
-                });
-                client.on('error', () => {
-                    void bridge?.close();
-                    void release();
-                });
-            } catch (error) {
-                client.close();
-                await release();
-                onRequest({ trace, outcome: 'failed', error: String(error), durationMs: Date.now() - started });
-            }
-        });
+        socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n\r\n');
     });
 
     return {

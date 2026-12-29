@@ -1,14 +1,16 @@
 import { type ChildProcess, spawn } from "child_process";
 import { randomBytes } from "crypto";
+import { constants } from "fs";
+import { access } from "fs/promises";
 import os from "os";
 import path from "path";
 
-import type { Result, Settings, TransportStatus } from "shared";
+import type { Result, TransportStatus } from "shared";
 
 import { SerialQueue } from "./serial";
 import type { BackendSDK } from "./types";
 
-const START_TIMEOUT_MS = 10_000;
+const START_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 5_000;
 const AGENT_VERSION = "0.1.0";
 
@@ -30,6 +32,7 @@ type ReadyEvent = {
 
 export class AgentService {
   private child: ChildProcess | undefined;
+  private readonly exitedChildren = new WeakSet<ChildProcess>();
   private readonly operations = new SerialQueue();
   private status: TransportStatus;
   private port: number | undefined;
@@ -44,7 +47,7 @@ export class AgentService {
       state: "idle",
       version: AGENT_VERSION,
       platform: `${os.platform()}/${os.arch()}`,
-      browser: "unknown",
+      impersonation: "unknown",
     };
   }
 
@@ -67,19 +70,18 @@ export class AgentService {
     return { port: this.port, token: this.token };
   }
 
-  public start(settings: Settings): Promise<Result<TransportStatus>> {
-    return this.operations.run(() => this.startInternal(settings));
+  public start(): Promise<Result<TransportStatus>> {
+    return this.operations.run(() => this.startInternal());
   }
 
-  private async startInternal(
-    settings: Settings,
-  ): Promise<Result<TransportStatus>> {
+  private async startInternal(): Promise<Result<TransportStatus>> {
     if (this.status.state === "running") {
       return { kind: "Ok", value: this.getStatus() };
     }
 
     this.setStatus({
       state: "starting",
+      impersonation: "unknown",
       error: undefined,
       routingError: undefined,
     });
@@ -90,62 +92,24 @@ export class AgentService {
       }
     ).process;
     const environment = runtimeProcess?.env ?? {};
-    const configuredPort = Number(
-      environment.MIMIKYU_AGENT_PORT ?? String(settings.agentPort),
-    );
-    const configuredToken =
-      environment.MIMIKYU_AGENT_TOKEN ?? settings.agentToken;
-    if (
-      settings.browserMode === "docker-managed" &&
-      configuredToken !== undefined &&
-      configuredToken !== ""
-    ) {
-      if (
-        !Number.isInteger(configuredPort) ||
-        configuredPort < 1 ||
-        configuredPort > 65535
-      ) {
-        return this.fail(
-          "MIMIKYU_AGENT_PORT must be a valid TCP port when using an external agent",
-        );
-      }
-      this.port = configuredPort;
-      this.token = configuredToken;
-      this.setStatus({
-        state: "running",
-        port: configuredPort,
-        browser: "unknown",
-      });
-      return { kind: "Ok", value: this.getStatus() };
-    }
-    if (settings.browserMode === "docker-managed") {
-      return this.fail(
-        "An agent token is required for Docker-managed browser routing",
-      );
-    }
-
     const agentPath =
       environment.MIMIKYU_AGENT_PATH ??
-      path.join(this.sdk.meta.assetsPath(), "agent", "server.mjs");
-    const nodePath = environment.MIMIKYU_AGENT_NODE ?? "node";
+      path.join(this.sdk.meta.assetsPath(), "server.mjs");
     const token = randomBytes(32).toString("hex");
-    const child = spawn(nodePath, [agentPath], {
-      cwd: path.dirname(agentPath),
-      env: {
-        ...environment,
-        MIMIKYU_AGENT_HOST: "127.0.0.1",
-        MIMIKYU_AGENT_PORT: String(
-          settings.agentPort === 0 ? 0 : settings.agentPort,
-        ),
-        MIMIKYU_TOKEN: token,
-        CHROME_DEBUGGING_HOST: settings.cdpHost,
-        CHROME_DEBUGGING_PORT: String(settings.cdpPort),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    } as never);
-    this.child = child;
 
     try {
+      const nodePath = await this.findNodeExecutable(environment);
+      const child = spawn(nodePath, [agentPath], {
+        cwd: path.dirname(agentPath),
+        env: {
+          ...environment,
+          MIMIKYU_AGENT_HOST: "127.0.0.1",
+          MIMIKYU_AGENT_PORT: "0",
+          MIMIKYU_TOKEN: token,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      } as never);
+      this.child = child;
       const ready = await this.waitUntilReady(child);
       if (ready.version !== AGENT_VERSION) {
         throw new Error(
@@ -157,14 +121,59 @@ export class AgentService {
       this.setStatus({
         state: "running",
         port: ready.port,
-        browser: "unknown",
+        impersonation: "ready",
         error: undefined,
       });
       return { kind: "Ok", value: this.getStatus() };
     } catch (error) {
-      await this.terminateChild();
-      return this.fail(String(error));
+      await this.terminateChild().catch(() => {});
+      const message =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "ENOENT"
+          ? "Node.js 20+ was not found. Install Node.js or set MIMIKYU_AGENT_NODE to its executable path"
+          : String(error);
+      return this.fail(message);
     }
+  }
+
+  private async findNodeExecutable(
+    environment: Record<string, string | undefined>,
+  ): Promise<string> {
+    const configured = environment.MIMIKYU_AGENT_NODE;
+    if (configured !== undefined && configured !== "") return configured;
+
+    const executable = os.platform() === "win32" ? "node.exe" : "node";
+    const home = environment.HOME ?? os.homedir();
+    const candidates = [
+      environment.npm_node_execpath,
+      environment.NVM_BIN === undefined
+        ? undefined
+        : path.join(environment.NVM_BIN, executable),
+      path.join(home, ".nvm", "current", "bin", executable),
+      os.platform() === "darwin"
+        ? path.join("/opt/homebrew/bin", executable)
+        : undefined,
+      path.join("/usr/local/bin", executable),
+      path.join("/usr/bin", executable),
+      path.join(home, ".volta", "bin", executable),
+      path.join(home, ".asdf", "shims", executable),
+      path.join(home, ".local", "share", "mise", "shims", executable),
+      environment.ProgramFiles === undefined
+        ? undefined
+        : path.join(environment.ProgramFiles, "nodejs", executable),
+    ].filter((candidate): candidate is string => candidate !== undefined);
+
+    for (const candidate of candidates) {
+      try {
+        await access(candidate, constants.X_OK);
+        return candidate;
+      } catch {
+        // Try the next installation location.
+      }
+    }
+    return executable;
   }
 
   public stop(): Promise<Result<TransportStatus>> {
@@ -180,7 +189,7 @@ export class AgentService {
       this.setStatus({
         state: "idle",
         port: undefined,
-        browser: "unknown",
+        impersonation: "unknown",
         error: undefined,
       });
       return { kind: "Ok", value: this.getStatus() };
@@ -215,8 +224,12 @@ export class AgentService {
         if (message !== "")
           this.sdk.console.error(`[Mimikyu agent] ${message}`);
       });
-      child.once("error", (error) => settle(() => reject(error)));
+      child.once("error", (error) => {
+        this.exitedChildren.add(child);
+        settle(() => reject(error));
+      });
       child.once("close", (code, signal) => {
+        this.exitedChildren.add(child);
         if (this.child !== child) return;
         this.child = undefined;
         this.onExit(
@@ -256,14 +269,14 @@ export class AgentService {
         settle(() => resolve(event as ReadyEvent));
         return;
       }
-      if (event.event === "browser") {
-        const browser =
-          event.state === "connected"
-            ? "connected"
-            : event.state === "disconnected"
-              ? "disconnected"
-              : "unavailable";
-        this.setStatus({ browser });
+      if (event.event === "impersonation") {
+        this.setStatus({
+          impersonation: event.state === "ready" ? "ready" : "unavailable",
+          error:
+            event.state === "ready"
+              ? undefined
+              : (event.error ?? "Impersonation transport is unavailable"),
+        });
         return;
       }
       if (
@@ -282,23 +295,35 @@ export class AgentService {
   private async terminateChild(): Promise<void> {
     const child = this.child;
     if (child === undefined) return;
-    await new Promise<void>((resolve, reject) => {
+    if (this.child === child) this.child = undefined;
+    if (this.exitedChildren.has(child)) return;
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
       let forced: Timeout | undefined;
-      const timeout = setTimeout(() => {
-        child.kill("SIGKILL");
-        forced = setTimeout(
-          () => reject(new Error("Mimikyu agent did not exit after SIGKILL")),
-          STOP_TIMEOUT_MS,
-        );
-      }, STOP_TIMEOUT_MS);
-      child.once("close", () => {
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
         if (forced !== undefined) clearTimeout(forced);
         resolve();
+      };
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        forced = setTimeout(() => {
+          this.sdk.console.error(
+            "[Mimikyu] Agent process did not confirm exit after SIGKILL",
+          );
+          finish();
+        }, STOP_TIMEOUT_MS);
+      }, STOP_TIMEOUT_MS);
+      child.once("close", () => {
+        this.exitedChildren.add(child);
+        finish();
       });
       child.kill("SIGTERM");
+      if (this.exitedChildren.has(child)) finish();
     });
-    if (this.child === child) this.child = undefined;
   }
 
   private setStatus(update: Partial<TransportStatus>): void {
@@ -310,7 +335,7 @@ export class AgentService {
     this.setStatus({
       state: "error",
       port: undefined,
-      browser: "unavailable",
+      impersonation: "unavailable",
       error,
     });
     return { kind: "Error", error };

@@ -5,17 +5,13 @@ export type Result<T> =
 
 export type TransportState =
   "idle" | "starting" | "running" | "stopping" | "error" | "unsupported";
-
-export type BrowserMode = "docker-managed" | "external-cdp";
-export type CookieMode = "shared" | "isolated";
-export type BrowserState =
-  "unknown" | "connected" | "disconnected" | "unavailable";
+export type ImpersonationState = "unknown" | "ready" | "unavailable";
 
 export type TransportStatus = {
   state: TransportState;
   version: string;
   platform: string;
-  browser: BrowserState;
+  impersonation: ImpersonationState;
   port?: number;
   error?: string;
   routingError?: string;
@@ -24,13 +20,12 @@ export type TransportStatus = {
 export type Settings = {
   enabled: boolean;
   autoStart: boolean;
-  browserMode: BrowserMode;
-  agentHost: string;
-  agentPort: number;
-  agentToken: string;
-  cookieMode: CookieMode;
-  cdpHost: string;
-  cdpPort: number;
+  impersonateTarget: string;
+  requestTimeoutSeconds: number;
+  verifyTls: boolean;
+  followRedirects: boolean;
+  maxRedirects: number;
+  autoUserAgent: boolean;
   maximumUploadMiB: number;
 };
 
@@ -46,7 +41,7 @@ export type ActivityEntry = {
   scheme: "http" | "https";
   host: string;
   port: number;
-  browserMode: BrowserMode;
+  impersonateTarget: string;
   statusCode?: number;
   protocol?: string;
   durationMs?: number;
